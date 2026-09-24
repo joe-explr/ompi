@@ -5,7 +5,7 @@
  *                         reserved.
  *
  * Copyright (c) 2022      IBM Corporation.  All rights reserved.
- * Copyright (c) 2025      Stony Brook University.  All rights reserved.
+ * Copyright (c) 2025-2026 Stony Brook University.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -281,6 +281,15 @@ static int component_register(void) {
                                            MCA_BASE_VAR_SCOPE_GROUP, &ompi_osc_ucx_outstanding_ops_flush_threshold);
     free(description_str);
 
+    mca_osc_ucx_component.ep_based_fence = true;
+    (void) mca_base_component_var_register(&mca_osc_ucx_component.super.osc_version, "ep_based_fence",
+                                           "Use UCX's endpoint-based fence (UCX_FENCE_MODE=ep_based) when the "
+                                           "UCX library supports it (UCX 1.19 or newer) and UCX_FENCE_MODE is not "
+                                           "set. It orders operations per endpoint and flushes only when they used "
+                                           "more than one lane, instead of flushing the whole worker (default: true)",
+                                           MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0, OPAL_INFO_LVL_5,
+                                           MCA_BASE_VAR_SCOPE_GROUP, &mca_osc_ucx_component.ep_based_fence);
+
     opal_common_ucx_mca_var_register(&mca_osc_ucx_component.super.osc_version);
 
     if (0 == access ("/dev/shm", W_OK)) {
@@ -306,17 +315,49 @@ static int progress_callback(void) {
     return 0;
 }
 
+/* Ask for UCX's endpoint-based fence in the osc context.  With the default
+ * fence mode, UCX implements ucp_worker_fence as a blocking flush of the whole
+ * worker whenever protocol v2 is enabled.  ep_based (UCX 1.19+) orders the
+ * operations of each endpoint, and flushes that endpoint only when its
+ * operations used more than one lane.  A fence mode the user set is left
+ * alone.  Returns true if the configuration was changed. */
+static bool osc_ucx_request_ep_based_fence(ucp_config_t *config)
+{
+    unsigned major = 0, minor = 0, release_number = 0;
+    ucs_status_t status;
+
+    if (!mca_osc_ucx_component.ep_based_fence ||
+        NULL != getenv("UCX_FENCE_MODE") || NULL != getenv("UCX_MPI_FENCE_MODE")) {
+        return false;
+    }
+
+    ucp_get_version(&major, &minor, &release_number);
+    if (UCX_VERSION(major, minor, release_number) < UCX_VERSION(1, 19, 0)) {
+        return false;
+    }
+
+    status = ucp_config_modify(config, "FENCE_MODE", "ep_based");
+    if (UCS_OK != status) {
+        OSC_UCX_VERBOSE(1, "ucp_config_modify(FENCE_MODE=ep_based) failed: %d", status);
+        return false;
+    }
+    return true;
+}
+
 static int ucp_context_init(bool enable_mt, int proc_world_size) {
     int ret = OMPI_SUCCESS;
     ucs_status_t status;
     ucp_config_t *config = NULL;
     ucp_params_t context_params;
+    bool ep_based_fence;
 
     status = ucp_config_read("MPI", NULL, &config);
     if (UCS_OK != status) {
         OSC_UCX_VERBOSE(1, "ucp_config_read failed: %d", status);
         return OMPI_ERROR;
     }
+
+    ep_based_fence = osc_ucx_request_ep_based_fence(config);
 
     /* initialize UCP context */
     memset(&context_params, 0, sizeof(context_params));
@@ -340,9 +381,25 @@ static int ucp_context_init(bool enable_mt, int proc_world_size) {
 #endif
 
     status = ucp_init(&context_params, config, &mca_osc_ucx_component.wpool->ucp_ctx);
+    if (UCS_OK != status && ep_based_fence) {
+        /* ep_based needs protocol v2 (UCX_PROTO_ENABLE=y).  Fall back to the
+           fence mode of the user's configuration. */
+        OSC_UCX_VERBOSE(1, "ucp_init with FENCE_MODE=ep_based failed: %d, "
+                        "retrying with the default fence mode", status);
+        ucp_config_release(config);
+        status = ucp_config_read("MPI", NULL, &config);
+        if (UCS_OK != status) {
+            OSC_UCX_VERBOSE(1, "ucp_config_read failed: %d", status);
+            return OMPI_ERROR;
+        }
+        ep_based_fence = false;
+        status = ucp_init(&context_params, config, &mca_osc_ucx_component.wpool->ucp_ctx);
+    }
     if (UCS_OK != status) {
         OSC_UCX_VERBOSE(1, "ucp_init failed: %d", status);
         ret = OMPI_ERROR;
+    } else if (ep_based_fence) {
+        OSC_UCX_VERBOSE(2, "using UCX_FENCE_MODE=ep_based");
     }
     ucp_config_release(config);
 

@@ -42,6 +42,7 @@ typedef struct ompi_osc_ucx_component {
     int num_modules;
     bool no_locks; /* Default value of the no_locks info key for new windows */
     bool acc_single_intrinsic;
+    bool ep_based_fence; /* Request UCX_FENCE_MODE=ep_based when UCX supports it */
     unsigned int priority;
     /* directory where to place backing files */
     char *backing_directory;
