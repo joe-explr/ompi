@@ -1,5 +1,6 @@
 /*
  * Copyright (C) Mellanox Technologies Ltd. 2001-2017. ALL RIGHTS RESERVED.
+ * Copyright (c) 2026      Stony Brook University.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -48,4 +49,6 @@ static void request_construct(ompi_osc_ucx_generic_request_t *request)
 OBJ_CLASS_INSTANCE(ompi_osc_ucx_generic_request_t, ompi_request_t,
                    request_construct, NULL);
 OBJ_CLASS_INSTANCE(ompi_osc_ucx_accumulate_request_t, ompi_request_t,
+                   request_construct, NULL);
+OBJ_CLASS_INSTANCE(ompi_osc_ucx_notify_request_t, ompi_request_t,
                    request_construct, NULL);

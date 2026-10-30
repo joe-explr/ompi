@@ -3,6 +3,7 @@
  * Copyright (c) 2019-2022 High Performance Computing Center Stuttgart,
  *                         University of Stuttgart.  All rights reserved.
  * Copyright (c) 2021      IBM Corporation. All rights reserved.
+ * Copyright (c) 2026      Stony Brook University.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -670,6 +671,101 @@ osc_ucx_notify_target(ompi_osc_ucx_module_t *module, int target, int notify,
     return (OPAL_SUCCESS == ret) ? OMPI_SUCCESS : OMPI_ERROR;
 }
 
+/* Whether notified operations take the callback path below.  It needs a
+ * nonblocking endpoint flush; without one they keep the fence/flush path. */
+#if HAVE_DECL_UCP_EP_FLUSH_NB
+#define OSC_UCX_NOTIFY_CALLBACK (mca_osc_ucx_component.notify_callback)
+#else
+#define OSC_UCX_NOTIFY_CALLBACK false
+#endif
+
+/* Callback path for notified operations.  Instead of ordering the counter
+ * update behind the data with a fence (put-like operations) or by waiting
+ * for the data with a blocking flush (get-like operations), the operation
+ * issues its data movement, then a nonblocking flush of the endpoint to the
+ * target, and returns.  The flush completes once the data has been placed at
+ * the target, or has arrived at the origin for a get, and its callback
+ * (osc_ucx_notify_data_done) then increments the counter.  The increment is a
+ * fetching atomic, so a second callback (osc_ucx_notify_counter_done) learns
+ * when it has been applied and completes the request.
+ *
+ * Until then the operation counts as outstanding in num_incomplete_req_ops,
+ * which opal_common_ucx_ctx_flush -- under MPI_Win_flush, unlock, fence,
+ * complete and free -- keeps progressing until it drops to zero.  Those calls
+ * therefore still cover the notification even though it is issued after they
+ * start.  Both callbacks run from UCX progress, so between the call and the
+ * next time the origin progresses, the counter update may not have been
+ * issued yet; the MPI progress rule allows that. */
+static void osc_ucx_notify_counter_done(void *request)
+{
+    ompi_osc_ucx_notify_request_t *req = (ompi_osc_ucx_notify_request_t *) request;
+    ompi_osc_ucx_module_t *module = req->super.module;
+
+    assert(module->ctx->num_incomplete_req_ops > 0);
+    OSC_UCX_DECREMENT_OUTSTANDING_NB_OPS(module);
+    if (req->internal) {
+        OMPI_OSC_UCX_REQUEST_RETURN(req);
+    } else {
+        ompi_request_complete(&req->super.super, true);
+    }
+}
+
+static void osc_ucx_notify_data_done(void *request)
+{
+    ompi_osc_ucx_notify_request_t *req = (ompi_osc_ucx_notify_request_t *) request;
+    ompi_osc_ucx_module_t *module = req->super.module;
+    int ret;
+
+    /* This usually runs inside UCX progress, where the periodic flush must not
+     * wait for requests (the accumulate callbacks do the same). */
+    module->notify_mem->skip_periodic_flush = true;
+    ret = opal_common_ucx_wpmem_fetch_nb(module->notify_mem, UCP_ATOMIC_FETCH_OP_FADD, 1,
+                                         req->target, &req->result, sizeof(uint64_t),
+                                         osc_ucx_notify_counter_addr(module, req->target,
+                                                                     req->notify),
+                                         osc_ucx_notify_counter_done, req, req->ep);
+    module->notify_mem->skip_periodic_flush = false;
+    if (OPAL_SUCCESS != ret) {
+        /* Nobody is left to report this to for the blocking variants, and the
+         * target would wait forever for the notification. */
+        OSC_UCX_ERROR("notification counter update failed: %d", ret);
+        abort();
+    }
+}
+
+/* Starts the callback path after the notified operation's data movement has
+ * been issued.  With a NULL request the notification is tracked internally;
+ * otherwise *request completes once the counter has been incremented. */
+static int osc_ucx_notify_after_data(ompi_osc_ucx_module_t *module, struct ompi_win_t *win,
+                                     int target, int notify, ucp_ep_h *ep,
+                                     struct ompi_request_t **request)
+{
+    ompi_osc_ucx_notify_request_t *req;
+    int ret;
+
+    OMPI_OSC_UCX_NOTIFY_REQUEST_ALLOC(win, req);
+    req->super.module = module;
+    req->target = target;
+    req->notify = notify;
+    req->ep = ep;
+    req->internal = (NULL == request);
+
+    OSC_UCX_INCREMENT_OUTSTANDING_NB_OPS(module);
+    ret = opal_common_ucx_wpmem_flush_target_nb(module->mem, target, osc_ucx_notify_data_done,
+                                                req, ep);
+    if (OPAL_SUCCESS != ret) {
+        /* The callback did not run, so nothing else refers to req. */
+        OSC_UCX_DECREMENT_OUTSTANDING_NB_OPS(module);
+        OMPI_OSC_UCX_REQUEST_RETURN(req);
+        return OMPI_ERROR;
+    }
+
+    if (NULL != request) {
+        *request = &req->super.super;
+    }
+    return OMPI_SUCCESS;
+}
+
 int ompi_osc_ucx_win_get_notify_value(struct ompi_win_t *win, int notify,
                                       OMPI_MPI_COUNT_TYPE *value)
 {
@@ -889,6 +985,10 @@ int ompi_osc_ucx_put_notify(const void *origin_addr, size_t origin_count,
         return ret;
     }
 
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, NULL);
+    }
+
     /* Flush to ensure the PUT is visible at the target before the counter
      * increment arrives. */
     ret = opal_common_ucx_wpmem_fence(module->mem);
@@ -919,6 +1019,10 @@ int ompi_osc_ucx_get_notify(void *origin_addr, size_t origin_count,
                            target, target_disp, target_count, target_dt, win);
     if (OMPI_SUCCESS != ret) {
         return ret;
+    }
+
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, NULL);
     }
 
     /* Flush to ensure the GET data is locally available before issuing the
@@ -959,6 +1063,10 @@ int ompi_osc_ucx_rput_notify(const void *origin_addr, size_t origin_count,
                            target_disp, target_count, target_dt, win);
     if (OMPI_SUCCESS != ret) {
         return ret;
+    }
+
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, request);
     }
 
     /* Fence to order the PUT before the counter increment. */
@@ -1003,6 +1111,10 @@ int ompi_osc_ucx_rget_notify(void *origin_addr, size_t origin_count,
         return ret;
     }
 
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, request);
+    }
+
     /* Blocking flush: the notification tells the target its window has been
      * read, so the GET must have completed before the counter is incremented
      * (MPI-5.1 12.6.4 requires that order). */
@@ -1041,6 +1153,10 @@ int ompi_osc_ucx_accumulate_notify(const void *origin_addr, size_t origin_count,
         return ret;
     }
 
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, NULL);
+    }
+
     /* Fence so that the accumulate is applied at the target before the counter
      * increment, as §12.6.4 requires. */
     ret = opal_common_ucx_wpmem_fence(module->mem);
@@ -1074,6 +1190,10 @@ int ompi_osc_ucx_get_accumulate_notify(const void *origin_addr, size_t origin_co
                                       op, win);
     if (OMPI_SUCCESS != ret) {
         return ret;
+    }
+
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, NULL);
     }
 
     /* Flush rather than fence: the result buffer must be locally valid, and the
@@ -1119,6 +1239,10 @@ int ompi_osc_ucx_raccumulate_notify(const void *origin_addr, size_t origin_count
                          target_count, target_dt, op, win, NULL);
     if (OMPI_SUCCESS != ret) {
         return ret;
+    }
+
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, request);
     }
 
     /* Fence to order the accumulate ahead of the counter increment. */
@@ -1170,6 +1294,10 @@ int ompi_osc_ucx_rget_accumulate_notify(const void *origin_addr, size_t origin_c
                              op, win, NULL);
     if (OMPI_SUCCESS != ret) {
         return ret;
+    }
+
+    if (OSC_UCX_NOTIFY_CALLBACK) {
+        return osc_ucx_notify_after_data(module, win, target, notify, ep, request);
     }
 
     /* Fence to order the accumulate ahead of the counter increment. */

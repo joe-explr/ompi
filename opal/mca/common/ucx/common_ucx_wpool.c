@@ -953,6 +953,48 @@ OPAL_DECLSPEC int opal_common_ucx_wpmem_flush_ep_nb(opal_common_ucx_wpmem_t *mem
 
 }
 
+/* Like opal_common_ucx_wpmem_flush_ep_nb, but flushes only the calling
+ * thread's endpoint to target instead of its whole worker, so the callback
+ * does not also wait for operations to other targets.  user_req_cb runs once
+ * every operation issued earlier on that endpoint has completed -- possibly
+ * before this returns, from inside this call. */
+OPAL_DECLSPEC int opal_common_ucx_wpmem_flush_target_nb(opal_common_ucx_wpmem_t *mem,
+                                                        int target,
+                                                        opal_common_ucx_user_req_handler_t user_req_cb,
+                                                        void *user_req_ptr, ucp_ep_h *dflt_ep)
+{
+#if HAVE_DECL_UCP_EP_FLUSH_NB
+    int rc = OPAL_SUCCESS;
+    ucp_ep_h ep = NULL;
+    ucp_rkey_h rkey = NULL;
+    opal_common_ucx_winfo_t *winfo = NULL;
+    opal_common_ucx_request_t *req;
+
+    rc = opal_common_ucx_tlocal_fetch(mem, target, &ep, &rkey, &winfo, dflt_ep);
+    if (OPAL_UNLIKELY(OPAL_SUCCESS != rc)) {
+        MCA_COMMON_UCX_ERROR("tlocal_fetch failed: %d", rc);
+        return rc;
+    }
+
+    opal_mutex_lock(&winfo->mutex);
+    req = ucp_ep_flush_nb(ep, 0, opal_common_ucx_req_completion);
+    if (UCS_PTR_IS_PTR(req)) {
+        req->ext_req = user_req_ptr;
+        req->ext_cb = user_req_cb;
+        req->winfo = winfo;
+    } else if (OPAL_UNLIKELY(UCS_PTR_IS_ERR(req))) {
+        MCA_COMMON_UCX_ERROR("ucp_ep_flush_nb failed: %d", UCS_PTR_STATUS(req));
+        rc = OPAL_ERROR;
+    } else if (NULL != user_req_cb) {
+        (*user_req_cb)(user_req_ptr);
+    }
+    opal_mutex_unlock(&winfo->mutex);
+    return rc;
+#else
+    return OPAL_ERR_NOT_SUPPORTED;
+#endif // HAVE_DECL_UCP_EP_FLUSH_NB
+}
+
 /* TODO Replace the input with opal_common_ucx_ctx_t */
 OPAL_DECLSPEC int opal_common_ucx_wpmem_fence(opal_common_ucx_wpmem_t *mem)
 {

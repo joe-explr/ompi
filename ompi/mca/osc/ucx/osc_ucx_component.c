@@ -290,6 +290,18 @@ static int component_register(void) {
                                            MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0, OPAL_INFO_LVL_5,
                                            MCA_BASE_VAR_SCOPE_GROUP, &mca_osc_ucx_component.ep_based_fence);
 
+    mca_osc_ucx_component.notify_callback = true;
+    (void) mca_base_component_var_register(&mca_osc_ucx_component.super.osc_version, "notify_callback",
+                                           "Increment the target's notification counter from the completion "
+                                           "callback of the notified operation's data movement, so the call "
+                                           "never waits for it.  If false, put-like operations order the counter "
+                                           "update with a fence and get-like ones with a blocking flush.  With "
+                                           "osc_ucx_ep_based_fence in effect, false lowers the latency of a single "
+                                           "put_notify by about half a microsecond, at a lower message rate and "
+                                           "with every get-like operation blocking (default: true)",
+                                           MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0, OPAL_INFO_LVL_5,
+                                           MCA_BASE_VAR_SCOPE_GROUP, &mca_osc_ucx_component.notify_callback);
+
     opal_common_ucx_mca_var_register(&mca_osc_ucx_component.super.osc_version);
 
     if (0 == access ("/dev/shm", W_OK)) {
@@ -478,6 +490,7 @@ static int component_finalize(void) {
     opal_common_ucx_mca_deregister();
     if (mca_osc_ucx_component.env_initialized) {
         opal_common_ucx_wpool_finalize(mca_osc_ucx_component.wpool);
+        OBJ_DESTRUCT(&mca_osc_ucx_component.notify_requests);
         OBJ_DESTRUCT(&mca_osc_ucx_component.accumulate_requests);
         OBJ_DESTRUCT(&mca_osc_ucx_component.requests);
     }
@@ -720,6 +733,17 @@ static int component_select(struct ompi_win_t *win, void **base, size_t size, pt
                                    sizeof(ompi_osc_ucx_accumulate_request_t),
                                    opal_cache_line_size,
                                    OBJ_CLASS(ompi_osc_ucx_accumulate_request_t),
+                                   0, 0, 8, 0, 8, NULL, 0, NULL, NULL, NULL);
+        if (OMPI_SUCCESS != ret) {
+            OSC_UCX_VERBOSE(1, "opal_free_list_init failed: %d", ret);
+            goto select_unlock;
+        }
+
+        OBJ_CONSTRUCT(&mca_osc_ucx_component.notify_requests, opal_free_list_t);
+        ret = opal_free_list_init (&mca_osc_ucx_component.notify_requests,
+                                   sizeof(ompi_osc_ucx_notify_request_t),
+                                   opal_cache_line_size,
+                                   OBJ_CLASS(ompi_osc_ucx_notify_request_t),
                                    0, 0, 8, 0, 8, NULL, 0, NULL, NULL, NULL);
         if (OMPI_SUCCESS != ret) {
             OSC_UCX_VERBOSE(1, "opal_free_list_init failed: %d", ret);

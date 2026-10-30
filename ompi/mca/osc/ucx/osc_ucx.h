@@ -1,6 +1,6 @@
 /*
  * Copyright (C) Mellanox Technologies Ltd. 2001-2017. ALL RIGHTS RESERVED.
- * Copyright (c) 2025      Stony Brook University.  All rights reserved.
+ * Copyright (c) 2025-2026 Stony Brook University.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -35,6 +35,7 @@ typedef struct ompi_osc_ucx_component {
     bool enable_mpi_threads;
     opal_free_list_t requests; /* request free list for the r* communication variants */
     opal_free_list_t accumulate_requests; /* request free list for the r* communication variants */
+    opal_free_list_t notify_requests; /* requests carrying a notification to its counter update */
     bool env_initialized; /* UCX environment is initialized or not */
     bool priority_is_set; /* Is ucp_ctx created and component priority has been set */
     int comm_world_size;
@@ -43,6 +44,8 @@ typedef struct ompi_osc_ucx_component {
     bool no_locks; /* Default value of the no_locks info key for new windows */
     bool acc_single_intrinsic;
     bool ep_based_fence; /* Request UCX_FENCE_MODE=ep_based when UCX supports it */
+    bool notify_callback; /* Increment notification counters from a completion callback
+                           * instead of ordering them with a fence or a blocking flush */
     unsigned int priority;
     /* directory where to place backing files */
     char *backing_directory;

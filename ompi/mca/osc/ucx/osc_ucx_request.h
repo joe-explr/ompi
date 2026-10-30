@@ -4,6 +4,7 @@
  * Copyright (c) 2015      Los Alamos National Security, LLC.  All rights
  *                         reserved.
  * Copyright (C) Mellanox Technologies Ltd. 2001-2017. ALL RIGHTS RESERVED.
+ * Copyright (c) 2026      Stony Brook University.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -20,7 +21,8 @@
 enum req_type {
     ACCUMULATE_REQ,
     RPUT_REQ,
-    RGET_REQ
+    RGET_REQ,
+    NOTIFY_REQ
 };
 
 enum acc_rma_type {
@@ -68,9 +70,22 @@ typedef struct ompi_osc_ucx_accumulate_request {
     void *free_ptr;
 } ompi_osc_ucx_accumulate_request_t;
 
+/* Carries a notified operation from the completion of its data movement to
+ * the counter increment at the target (see osc_ucx_notify_after_data).  It is
+ * the user's request for the r*_notify variants and internal otherwise. */
+typedef struct ompi_osc_ucx_notify_request {
+    ompi_osc_ucx_request_t super;
+    int target;
+    int notify;
+    ucp_ep_h *ep;    /* default endpoint to target, for the counter update */
+    bool internal;   /* no MPI request was handed out: return it on completion */
+    uint64_t result; /* landing buffer for the counter's old value, unused */
+} ompi_osc_ucx_notify_request_t;
+
 OBJ_CLASS_DECLARATION(ompi_osc_ucx_request_t);
 OBJ_CLASS_DECLARATION(ompi_osc_ucx_generic_request_t);
 OBJ_CLASS_DECLARATION(ompi_osc_ucx_accumulate_request_t);
+OBJ_CLASS_DECLARATION(ompi_osc_ucx_notify_request_t);
 
 #define OMPI_OSC_UCX_GENERIC_REQUEST_ALLOC(win, req, _req_type)                         \
     do {                                                                                \
@@ -130,11 +145,35 @@ OBJ_CLASS_DECLARATION(ompi_osc_ucx_accumulate_request_t);
         req->free_ptr = NULL;                                                   \
     } while (0)
 
+#define OMPI_OSC_UCX_NOTIFY_REQUEST_ALLOC(win, req)                                     \
+    do {                                                                                \
+        opal_free_list_item_t *item;                                                    \
+        do {                                                                            \
+            item = opal_free_list_get(&mca_osc_ucx_component.notify_requests);          \
+            if (item == NULL) {                                                         \
+                if (module->ctx->num_incomplete_req_ops > 0) {                          \
+                    opal_common_ucx_wpool_progress(mca_osc_ucx_component.wpool);        \
+                }                                                                       \
+            }                                                                           \
+        } while (item == NULL);                                                         \
+        req = (ompi_osc_ucx_notify_request_t*) item;                                    \
+        OMPI_REQUEST_INIT(&req->super.super, false);                                    \
+        req->super.super.req_mpi_object.win = win;                                      \
+        req->super.super.req_complete = false;                                          \
+        req->super.super.req_state = OMPI_REQUEST_ACTIVE;                               \
+        req->super.super.req_status.MPI_ERROR = MPI_SUCCESS;                            \
+        req->super.module = NULL;                                                       \
+        req->super.request_type = NOTIFY_REQ;                                           \
+    } while (0)
+
 #define OMPI_OSC_UCX_REQUEST_RETURN(req)                                                \
     do {                                                                                \
         OMPI_REQUEST_FINI(&req->super.super);                                           \
         if (req->super.request_type == ACCUMULATE_REQ) {                                \
             opal_free_list_return (&mca_osc_ucx_component.accumulate_requests,          \
+                                   (opal_free_list_item_t*) req);                       \
+        } else if (req->super.request_type == NOTIFY_REQ) {                             \
+            opal_free_list_return (&mca_osc_ucx_component.notify_requests,              \
                                    (opal_free_list_item_t*) req);                       \
         } else {                                                                        \
             opal_free_list_return (&mca_osc_ucx_component.requests,                     \
