@@ -101,6 +101,11 @@ typedef struct {
     int *recv_worker_displs;
     size_t comm_size;
     opal_atomic_int64_t num_incomplete_req_ops;
+    /* Set when a completion callback issued an operation (and stopped
+     * counting it in num_incomplete_req_ops) that no flush has covered yet.
+     * The flush that ran that callback is not guaranteed to cover it, so
+     * opal_common_ucx_ctx_flush flushes once more when this is set. */
+    volatile bool unflushed_cb_ops;
 } opal_common_ucx_ctx_t;
 
 /* Worker Pool memory (wpmem) is an object that represents a remotely accessible

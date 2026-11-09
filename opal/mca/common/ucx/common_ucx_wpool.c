@@ -376,6 +376,7 @@ OPAL_DECLSPEC int opal_common_ucx_wpctx_create(opal_common_ucx_wpool_t *wpool, i
     ctx->recv_worker_addrs = NULL;
     ctx->recv_worker_displs = NULL;
     ctx->num_incomplete_req_ops = 0;
+    ctx->unflushed_cb_ops = false;
     ret = exchange_func(wpool->recv_waddr, wpool->recv_waddr_len, &ctx->recv_worker_addrs,
                         &ctx->recv_worker_displs, exchange_metadata);
     if (ret != OPAL_SUCCESS) {
@@ -890,6 +891,11 @@ OPAL_DECLSPEC int opal_common_ucx_ctx_flush(opal_common_ucx_ctx_t *ctx,
         return OPAL_SUCCESS;
     }
 
+    /* A worker flush covers whatever callbacks issued before it starts. */
+    if (OPAL_COMMON_UCX_SCOPE_WORKER == scope) {
+        ctx->unflushed_cb_ops = false;
+    }
+
     rc = ctx_flush(ctx, scope, target);
     if (rc != OPAL_SUCCESS) {
         return rc;
@@ -906,6 +912,13 @@ OPAL_DECLSPEC int opal_common_ucx_ctx_flush(opal_common_ucx_ctx_t *ctx,
             opal_progress();
             spin = 0;
         }
+    }
+
+    /* Callbacks run by the flushes above may have issued operations that
+     * those flushes do not cover. */
+    if (ctx->unflushed_cb_ops) {
+        ctx->unflushed_cb_ops = false;
+        rc = ctx_flush(ctx, OPAL_COMMON_UCX_SCOPE_WORKER, 0);
     }
 
     return rc;

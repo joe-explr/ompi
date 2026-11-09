@@ -685,9 +685,11 @@ osc_ucx_notify_target(ompi_osc_ucx_module_t *module, int target, int notify,
  * issues its data movement, then a nonblocking flush of the endpoint to the
  * target, and returns.  The flush completes once the data has been placed at
  * the target, or has arrived at the origin for a get, and its callback
- * (osc_ucx_notify_data_done) then increments the counter.  The increment is a
- * fetching atomic, so a second callback (osc_ucx_notify_counter_done) learns
- * when it has been applied and completes the request.
+ * (osc_ucx_notify_data_done) then increments the counter.  For the
+ * request-based variants the increment is a fetching atomic, so a second
+ * callback (osc_ucx_notify_counter_done) learns when it has been applied and
+ * completes the request.  The blocking variants have no request to complete,
+ * so they post the increment and leave it to the next flush.
  *
  * Until then the operation counts as outstanding in num_incomplete_req_ops,
  * which opal_common_ucx_ctx_flush -- under MPI_Win_flush, unlock, fence,
@@ -719,11 +721,30 @@ static void osc_ucx_notify_data_done(void *request)
     /* This usually runs inside UCX progress, where the periodic flush must not
      * wait for requests (the accumulate callbacks do the same). */
     module->notify_mem->skip_periodic_flush = true;
-    ret = opal_common_ucx_wpmem_fetch_nb(module->notify_mem, UCP_ATOMIC_FETCH_OP_FADD, 1,
-                                         req->target, &req->result, sizeof(uint64_t),
+    if (req->internal) {
+        /* No user request waits on this, so post the increment without
+         * waiting for its reply.  It stops counting as outstanding once
+         * posted; unflushed_cb_ops makes the flush that is waiting for it
+         * flush once more to cover it.  Set the flag before the decrement so
+         * a flush that sees the count reach zero also sees the flag. */
+        ret = opal_common_ucx_wpmem_post(module->notify_mem, UCP_ATOMIC_POST_OP_ADD, 1,
+                                         req->target, sizeof(uint64_t),
                                          osc_ucx_notify_counter_addr(module, req->target,
                                                                      req->notify),
-                                         osc_ucx_notify_counter_done, req, req->ep);
+                                         req->ep);
+        if (OPAL_SUCCESS == ret) {
+            module->ctx->unflushed_cb_ops = true;
+            assert(module->ctx->num_incomplete_req_ops > 0);
+            OSC_UCX_DECREMENT_OUTSTANDING_NB_OPS(module);
+            OMPI_OSC_UCX_REQUEST_RETURN(req);
+        }
+    } else {
+        ret = opal_common_ucx_wpmem_fetch_nb(module->notify_mem, UCP_ATOMIC_FETCH_OP_FADD, 1,
+                                             req->target, &req->result, sizeof(uint64_t),
+                                             osc_ucx_notify_counter_addr(module, req->target,
+                                                                         req->notify),
+                                             osc_ucx_notify_counter_done, req, req->ep);
+    }
     module->notify_mem->skip_periodic_flush = false;
     if (OPAL_SUCCESS != ret) {
         /* Nobody is left to report this to for the blocking variants, and the
